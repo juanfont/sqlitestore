@@ -49,6 +49,8 @@ jobs:
       - name: go.mod is tidy
         run: go mod tidy -diff
       - run: go vet ./...
+      - name: no SQLite driver outside the tests
+        run: test -z "$(go list -deps . | grep -E 'modernc.org|go-sqlite3' | tee /dev/stderr)"
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - name: gosec

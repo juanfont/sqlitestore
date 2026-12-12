@@ -81,3 +81,30 @@ func FuzzCookie(f *testing.F) {
 		}
 	})
 }
+
+// Logout against renewal, both having read the session: however they interleave, the
+// session is over.
+func TestLogoutBeatsRenewal(t *testing.T) {
+	db := openDB(t)
+	s := newStore(t, db)
+	for range 100 {
+		c := login(t, s, "alice")
+		logout, stepUp := request(c), request(c)
+		ending, renewing := get(t, s, logout), get(t, s, stepUp)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if err := s.Delete(logout, httptest.NewRecorder(), ending); err != nil {
+				t.Error(err)
+			}
+		})
+		wg.Go(func() {
+			if err := s.Renew(stepUp, httptest.NewRecorder(), renewing); err != nil && !errors.Is(err, ErrGone) {
+				t.Error(err)
+			}
+		})
+		wg.Wait()
+		if n := count(t, db); n != 0 {
+			t.Fatalf("logged out, and %d rows are left", n)
+		}
+	}
+}

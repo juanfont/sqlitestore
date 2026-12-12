@@ -6,6 +6,7 @@
 package sqlitestore
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -27,9 +28,19 @@ var (
 	// session someone ended.
 	ErrGone = errors.New("sqlitestore: the session no longer exists")
 
+	// ErrUndecodable comes from Get when the session is there and its values can't be
+	// read: a type no longer registered with gob, or a row someone edited. The session
+	// that comes with it is empty, and Delete ends it.
+	ErrUndecodable = errors.New("sqlitestore: the session's values can't be decoded")
+
 	// ErrOldTable says the table is michaeljs1990/sqlitestore's, whose IDs are row
 	// numbers. Drop it or name another one: its sessions can't be kept.
 	ErrOldTable = errors.New("sqlitestore: the table has row numbers as session IDs; drop it or use another name")
+)
+
+const (
+	minHashKey = 32
+	maxCookie  = 4096 // browsers keep no more; a longer one isn't worth decoding
 )
 
 // DB is what the store needs: *sql.DB, or anything that wraps one. Bring any SQLite
@@ -61,18 +72,22 @@ var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 func Schema(table string) string {
 	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (
     id TEXT PRIMARY KEY,
+    prev_id TEXT,
     data TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_%[1]s_expires_at ON %[1]s(expires_at);
+CREATE INDEX IF NOT EXISTS idx_%[1]s_prev_id ON %[1]s(prev_id);
 `, table)
 }
 
 // New returns a store over db, making its table if need be. Options start as Path=/,
 // HttpOnly, Secure and SameSite=Lax, with maxAge in whole seconds: change them before
-// serving, as for development over plain HTTP. keyPairs are a hash key and a block key,
-// then older pairs still accepted; see securecookie.CodecsFromPairs.
+// serving, as for development over plain HTTP. keyPairs are a hash key of 32 bytes or
+// more and a block key of 16, 24 or 32, then older pairs still accepted; see
+// securecookie.CodecsFromPairs. Without a block key the values are signed but readable
+// in the database.
 func New(db DB, table string, maxAge time.Duration, keyPairs ...[]byte) (*Store, error) {
 	if !tableName.MatchString(table) {
 		return nil, fmt.Errorf("sqlitestore: %q can't be a table name", table)
@@ -113,7 +128,14 @@ func newCodecs(keyPairs [][]byte) ([]securecookie.Codec, error) {
 	if len(keyPairs) == 0 {
 		return nil, errors.New("sqlitestore: a hash key is needed")
 	}
-	codecs := securecookie.CodecsFromPairs(keyPairs...)
+	own := make([][]byte, len(keyPairs)) // securecookie keeps the slices it is given
+	for i, k := range keyPairs {
+		if i%2 == 0 && len(k) < minHashKey {
+			return nil, fmt.Errorf("sqlitestore: hash key %d has %d bytes, and needs %d", i/2+1, len(k), minHashKey)
+		}
+		own[i] = bytes.Clone(k)
+	}
+	codecs := securecookie.CodecsFromPairs(own...)
 	for i, c := range codecs {
 		if sc, ok := c.(*securecookie.SecureCookie); ok {
 			// expires_at alone says when a session ends, and values live in the
@@ -135,61 +157,79 @@ func (s *Store) Get(r *http.Request, name string) (*sessions.Session, error) {
 
 // New reads the session the request's cookie names. Without a cookie, or with one that
 // doesn't decode or names no live session, it is a new one and no error. An error is the
-// database's.
+// database's, or ErrUndecodable.
 func (s *Store) New(r *http.Request, name string) (*sessions.Session, error) {
 	session := sessions.NewSession(s, name)
 	opts := *s.Options
 	session.Options = &opts
 	session.IsNew = true
 
-	c, err := r.Cookie(name)
-	if err != nil {
-		return session, nil
-	}
-	var id string
-	if securecookie.DecodeMulti(name, c.Value, &id, s.Codecs...) != nil {
+	id := s.cookieID(r, name)
+	if id == "" {
 		return session, nil
 	}
 	var data string
-	err = s.db.QueryRowContext(r.Context(), "SELECT data FROM "+s.table+" WHERE id = ? AND expires_at > ?", hashed(id), s.now().Unix()).Scan(&data)
+	err := s.db.QueryRowContext(r.Context(), "SELECT data FROM "+s.table+" WHERE id = ? AND expires_at > ?", hashed(id), s.now().Unix()).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return session, nil
 	}
 	if err != nil {
 		return session, fmt.Errorf("sqlitestore: reading the session: %w", err)
 	}
+	session.ID, session.IsNew = id, false
 	values := map[any]any{}
-	if err := securecookie.DecodeMulti(name, data, &values, s.Codecs...); err != nil {
-		return session, fmt.Errorf("sqlitestore: decoding the session: %w", err)
+	if err := securecookie.DecodeMulti(dataName(name, id), data, &values, s.Codecs...); err != nil {
+		return session, fmt.Errorf("%w: %w", ErrUndecodable, err)
 	}
-	session.ID, session.Values, session.IsNew = id, values, false
+	session.Values = values
 	return session, nil
 }
 
-// Save writes the session and its cookie, and starts its MaxAge again. With a MaxAge of
-// zero or less it deletes both. It returns ErrGone, and sets no cookie, when the session
-// was ended meanwhile.
+// cookieID is the ID in the first cookie called name that decodes, "" without one. A
+// browser may send several: a sibling subdomain can set one that comes first.
+func (s *Store) cookieID(r *http.Request, name string) string {
+	for _, c := range r.CookiesNamed(name) {
+		var id string
+		if len(c.Value) <= maxCookie && securecookie.DecodeMulti(name, c.Value, &id, s.Codecs...) == nil {
+			return id
+		}
+	}
+	return ""
+}
+
+// dataName is what a row's values are signed for: that session and no other, so values
+// copied to another row don't decode.
+func dataName(name, id string) string { return name + "|" + hashed(id) }
+
+// Save writes the session and its cookie, and starts its MaxAge again. With a negative
+// MaxAge it is Delete; zero is an error. It returns ErrGone, and sets no cookie, when the
+// session ended or was renewed meanwhile. Of two requests that save at once, the last
+// one's values stay.
 func (s *Store) Save(r *http.Request, w http.ResponseWriter, session *sessions.Session) error {
 	return s.save(r, w, session, session.ID)
 }
 
-// Renew is Save under a new ID; the old one opens nothing from then on. Call it when
-// what a session may do grows, at login above all: otherwise whoever planted a cookie in
-// the browser before the login holds the session after it.
+// Renew is Save under a new ID; the old one opens nothing from then on, and requests
+// still holding it can't save. Call it when what a session may do changes, at login above
+// all: otherwise whoever planted a cookie in the browser before the login holds the
+// session after it. It keeps Values: at login, clear them first.
 func (s *Store) Renew(r *http.Request, w http.ResponseWriter, session *sessions.Session) error {
 	return s.save(r, w, session, rand.Text())
 }
 
 // save writes the session under id, in place of its own.
 func (s *Store) save(r *http.Request, w http.ResponseWriter, session *sessions.Session, id string) error {
-	if session.Options.MaxAge <= 0 {
+	switch {
+	case session.Options.MaxAge < 0:
 		return s.Delete(r, w, session)
+	case session.Options.MaxAge == 0:
+		return errors.New("sqlitestore: the session's MaxAge is 0: set how long it lasts, or a negative one to delete it")
 	}
 	if id == "" {
 		id = rand.Text()
 	}
 	// Both encoded before the row changes: past that, a failure would lose the session.
-	data, err := securecookie.EncodeMulti(session.Name(), session.Values, s.Codecs...)
+	data, err := securecookie.EncodeMulti(dataName(session.Name(), id), session.Values, s.Codecs...)
 	if err != nil {
 		return fmt.Errorf("sqlitestore: encoding the session: %w", err)
 	}
@@ -205,8 +245,11 @@ func (s *Store) save(r *http.Request, w http.ResponseWriter, session *sessions.S
 		res, err = s.db.ExecContext(r.Context(), "INSERT INTO "+s.table+" (id, data, created_at, expires_at) VALUES (?, ?, ?, ?)",
 			hashed(id), data, now.Unix(), expires)
 	} else {
-		res, err = s.db.ExecContext(r.Context(), "UPDATE "+s.table+" SET id = ?, data = ?, expires_at = ? WHERE id = ?",
-			hashed(id), data, expires, hashed(session.ID))
+		// prev_id lets a logout that read the session before this renewal still end it.
+		old := hashed(session.ID)
+		res, err = s.db.ExecContext(r.Context(), "UPDATE "+s.table+
+			" SET prev_id = CASE WHEN id = ?1 THEN prev_id ELSE id END, id = ?1, data = ?2, expires_at = ?3 WHERE id = ?4 AND expires_at > ?5",
+			hashed(id), data, expires, old, now.Unix())
 	}
 	if err != nil {
 		return fmt.Errorf("sqlitestore: saving the session: %w", err)
@@ -223,21 +266,21 @@ func (s *Store) save(r *http.Request, w http.ResponseWriter, session *sessions.S
 	return nil
 }
 
-// Delete ends the session: its row goes, its values too, and the browser is told to drop
-// the cookie. A client that hangs up doesn't stop it.
+// Delete ends the session: its row goes, then its values, and the browser is told to
+// drop the cookie. If the row can't be deleted nothing changes, and it can be tried
+// again. A client that hangs up doesn't stop it.
 func (s *Store) Delete(r *http.Request, w http.ResponseWriter, session *sessions.Session) error {
+	if session.ID != "" {
+		id := hashed(session.ID)
+		if _, err := s.db.ExecContext(context.WithoutCancel(r.Context()), "DELETE FROM "+s.table+" WHERE id = ? OR prev_id = ?", id, id); err != nil {
+			return fmt.Errorf("sqlitestore: deleting the session: %w", err)
+		}
+	}
+	session.ID, session.IsNew = "", true
+	clear(session.Values)
 	opts := *session.Options
 	opts.MaxAge = -1
 	http.SetCookie(w, sessions.NewCookie(session.Name(), "", &opts))
-	clear(session.Values)
-	id := session.ID
-	session.ID, session.IsNew = "", true
-	if id == "" {
-		return nil
-	}
-	if _, err := s.db.ExecContext(context.WithoutCancel(r.Context()), "DELETE FROM "+s.table+" WHERE id = ?", hashed(id)); err != nil {
-		return fmt.Errorf("sqlitestore: deleting the session: %w", err)
-	}
 	return nil
 }
 
@@ -252,7 +295,7 @@ func (s *Store) Cleanup(ctx context.Context) (int64, error) {
 }
 
 // CleanupEvery runs Cleanup now and then every so often, until ctx ends. It blocks: give
-// it a goroutine. onError hears each failure, and may be nil.
+// it a goroutine. every must be positive, as time.NewTicker's. onError hears each failure, and may be nil.
 func (s *Store) CleanupEvery(ctx context.Context, every time.Duration, onError func(error)) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()

@@ -2,6 +2,7 @@ package sqlitestore_test
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"fmt"
 	"log"
@@ -13,6 +14,14 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// secret stands in for reading 32 random bytes from your configuration. They must be the
+// same at every start, or every restart logs everyone out.
+func secret(string) []byte {
+	key := make([]byte, 32)
+	rand.Read(key)
+	return key
+}
+
 func Example() {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
@@ -21,9 +30,7 @@ func Example() {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 
-	// Keep the keys out of the code: 32 random bytes each, the same at every start.
-	hashKey, blockKey := make([]byte, 32), make([]byte, 32)
-	store, err := sqlitestore.New(db, "sessions", 4*time.Hour, hashKey, blockKey)
+	store, err := sqlitestore.New(db, "sessions", 4*time.Hour, secret("hash key"), secret("block key"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -38,6 +45,7 @@ func Example() {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
+		clear(session.Values) // nothing from before the login
 		session.Values["user"] = "alice"
 		// Renew, not Save: the session is worth more from here on.
 		if err := store.Renew(r, w, session); err != nil {
