@@ -241,8 +241,9 @@ func TestKeysAreChecked(t *testing.T) {
 
 func TestTableNameIsChecked(t *testing.T) {
 	for _, name := range []string{"", "a b", "x` (id); --"} {
-		if _, err := New(openDB(t), name, time.Hour, hashKey); err == nil {
-			t.Errorf("%q: want an error", name)
+		// The store's own error: SQLite refuses these too, and might not the next one.
+		if _, err := New(openDB(t), name, time.Hour, hashKey); err == nil || !strings.Contains(err.Error(), "can't be a table name") {
+			t.Errorf("%q: err = %v, want the name refused", name, err)
 		}
 	}
 }

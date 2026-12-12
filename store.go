@@ -41,6 +41,10 @@ var (
 const (
 	minHashKey = 32
 	maxCookie  = 4096 // browsers keep no more; a longer one isn't worth decoding
+	maxCookies = 16   // of one name in a request; a browser has a few at most
+
+	cleanupBatch  = 1000
+	deleteTimeout = 30 * time.Second
 )
 
 // DB is what the store needs: *sql.DB, or anything that wraps one. Bring any SQLite
@@ -68,7 +72,8 @@ var _ sessions.Store = (*Store)(nil)
 var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // Schema is the SQL that makes the table and its index. The store runs it itself; it is
-// here for programs that declare their whole schema in one place.
+// here for programs that declare their whole schema in one place. table goes into the SQL
+// as it is, and only New checks it: never take it from a request.
 func Schema(table string) string {
 	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (
     id TEXT PRIMARY KEY,
@@ -155,46 +160,48 @@ func (s *Store) Get(r *http.Request, name string) (*sessions.Session, error) {
 	return sessions.GetRegistry(r).Get(s, name)
 }
 
-// New reads the session the request's cookie names. Without a cookie, or with one that
-// doesn't decode or names no live session, it is a new one and no error. An error is the
-// database's, or ErrUndecodable.
+// New reads the session the request's cookie names, the first live one if it sends
+// several. Without a cookie, or with one that doesn't decode or names no live session,
+// it is a new one and no error. An error is the database's, or ErrUndecodable.
 func (s *Store) New(r *http.Request, name string) (*sessions.Session, error) {
 	session := sessions.NewSession(s, name)
 	opts := *s.Options
 	session.Options = &opts
 	session.IsNew = true
 
-	id := s.cookieID(r, name)
-	if id == "" {
+	for _, id := range s.cookieIDs(r, name) {
+		var data string
+		err := s.db.QueryRowContext(r.Context(), "SELECT data FROM "+s.table+" WHERE id = ? AND expires_at > ?", hashed(id), s.now().Unix()).Scan(&data)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return session, fmt.Errorf("sqlitestore: reading the session: %w", err)
+		}
+		session.ID, session.IsNew = id, false
+		values := map[any]any{}
+		if err := securecookie.DecodeMulti(dataName(name, id), data, &values, s.Codecs...); err != nil {
+			return session, fmt.Errorf("%w: %w", ErrUndecodable, err)
+		}
+		session.Values = values
 		return session, nil
 	}
-	var data string
-	err := s.db.QueryRowContext(r.Context(), "SELECT data FROM "+s.table+" WHERE id = ? AND expires_at > ?", hashed(id), s.now().Unix()).Scan(&data)
-	if errors.Is(err, sql.ErrNoRows) {
-		return session, nil
-	}
-	if err != nil {
-		return session, fmt.Errorf("sqlitestore: reading the session: %w", err)
-	}
-	session.ID, session.IsNew = id, false
-	values := map[any]any{}
-	if err := securecookie.DecodeMulti(dataName(name, id), data, &values, s.Codecs...); err != nil {
-		return session, fmt.Errorf("%w: %w", ErrUndecodable, err)
-	}
-	session.Values = values
 	return session, nil
 }
 
-// cookieID is the ID in the first cookie called name that decodes, "" without one. A
-// browser may send several: a sibling subdomain can set one that comes first.
-func (s *Store) cookieID(r *http.Request, name string) string {
-	for _, c := range r.CookiesNamed(name) {
+// cookieIDs are the IDs in the cookies called name that decode, in the browser's order.
+// It may send several: one from before a change of Path or Domain, or one that a sibling
+// subdomain set. Those past maxCookies aren't worth the work they ask for.
+func (s *Store) cookieIDs(r *http.Request, name string) []string {
+	cookies := r.CookiesNamed(name)
+	var ids []string
+	for _, c := range cookies[:min(len(cookies), maxCookies)] {
 		var id string
 		if len(c.Value) <= maxCookie && securecookie.DecodeMulti(name, c.Value, &id, s.Codecs...) == nil {
-			return id
+			ids = append(ids, id)
 		}
 	}
-	return ""
+	return ids
 }
 
 // dataName is what a row's values are signed for: that session and no other, so values
@@ -268,11 +275,14 @@ func (s *Store) save(r *http.Request, w http.ResponseWriter, session *sessions.S
 
 // Delete ends the session: its row goes, then its values, and the browser is told to
 // drop the cookie. If the row can't be deleted nothing changes, and it can be tried
-// again. A client that hangs up doesn't stop it.
+// again. A client that hangs up doesn't stop it; a database that doesn't answer does,
+// after 30 seconds.
 func (s *Store) Delete(r *http.Request, w http.ResponseWriter, session *sessions.Session) error {
 	if session.ID != "" {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), deleteTimeout)
+		defer cancel()
 		id := hashed(session.ID)
-		if _, err := s.db.ExecContext(context.WithoutCancel(r.Context()), "DELETE FROM "+s.table+" WHERE id = ? OR prev_id = ?", id, id); err != nil {
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM "+s.table+" WHERE id = ? OR prev_id = ?", id, id); err != nil {
 			return fmt.Errorf("sqlitestore: deleting the session: %w", err)
 		}
 	}
@@ -285,13 +295,24 @@ func (s *Store) Delete(r *http.Request, w http.ResponseWriter, session *sessions
 }
 
 // Cleanup deletes the expired sessions and says how many there were. They open nothing
-// before that; this is about the size of the table.
+// before that; this is about the size of the table. It deletes them in batches, so that
+// logins and logouts get their turn to write.
 func (s *Store) Cleanup(ctx context.Context) (int64, error) {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM "+s.table+" WHERE expires_at <= ?", s.now().Unix())
-	if err != nil {
-		return 0, fmt.Errorf("sqlitestore: cleaning up: %w", err)
+	var total int64
+	for {
+		res, err := s.db.ExecContext(ctx, "DELETE FROM "+s.table+" WHERE id IN (SELECT id FROM "+s.table+" WHERE expires_at <= ? LIMIT ?)", s.now().Unix(), cleanupBatch)
+		if err != nil {
+			return total, fmt.Errorf("sqlitestore: cleaning up: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, fmt.Errorf("sqlitestore: cleaning up: %w", err)
+		}
+		total += n
+		if n < cleanupBatch {
+			return total, nil
+		}
 	}
-	return res.RowsAffected()
 }
 
 // CleanupEvery runs Cleanup now and then every so often, until ctx ends. It blocks: give

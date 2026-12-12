@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -41,7 +42,8 @@ func Example() {
 	const name = "__Host-session"
 	login := func(w http.ResponseWriter, r *http.Request) {
 		session, err := store.Get(r, name)
-		if err != nil {
+		// Values that can't be read don't stop a login: Renew replaces them.
+		if err != nil && !errors.Is(err, sqlitestore.ErrUndecodable) {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}

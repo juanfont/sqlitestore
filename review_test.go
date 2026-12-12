@@ -187,7 +187,7 @@ func TestOversizedCookiesArentDecoded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id := s.cookieID(request(&http.Cookie{Name: cookieName, Value: value}), cookieName); id != "" {
+	if ids := s.cookieIDs(request(&http.Cookie{Name: cookieName, Value: value}), cookieName); len(ids) != 0 {
 		t.Error("a cookie over the limit was decoded")
 	}
 }
